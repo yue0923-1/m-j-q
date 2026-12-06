@@ -379,6 +379,7 @@ body{
   耀丸小狗酱 · ID：Ywxgj0923y<br/>以星光赴约，岁岁平安
 </div>
 
+<script src="https://cdn.goeasy.io/goeasy-2.6.3.min.js"></script>
 <script>
 (function(){
   // 星星背景
@@ -459,9 +460,23 @@ body{
     }
   })
 
-  //弹幕核心！弹幕池！全部保存，循环不断生成！
+  // ===== 全网互通弹幕（GoEasy 实时 + 历史） =====
+  const APPKEY = "BC-61cbc1d13eb54c729d333ca7ae59087b";
+  const DANMU_CHANNEL = "maq_danmu_1212";
+  const MSG_CHANNEL = "maq_msg_1212";
+
   const barrageWrap = document.getElementById("barrageArea");
   let danmuPool = [];
+  const danmuSeen = {};
+  const localDanmu = [];
+  let gReady = false;
+
+  const goEasy = GoEasy.getInstance({
+    host: "hangzhou.goeasy.io",
+    appkey: APPKEY,
+    modules: ["pubsub"]
+  });
+  const pubsub = goEasy.pubsub;
 
   function spawnOneDanmu(text){
     const b = document.createElement("div");
@@ -469,41 +484,150 @@ body{
     b.innerText = text;
     b.style.top = Math.random()*(barrageWrap.clientHeight - 40) + "px";
     barrageWrap.appendChild(b);
-    setTimeout(()=>{ b.remove(); },7000);
+    setTimeout(function(){ b.remove(); },7000);
   }
 
-  //定时从池子循环不断抛出弹幕！
+  function addDanmu(text, key, spawnNow){
+    if(!text) return;
+    if(danmuSeen[key]) return;
+    danmuSeen[key] = 1;
+    danmuPool.push(text);
+    if(danmuPool.length > 300) danmuPool.shift();
+    if(spawnNow) spawnOneDanmu(text);
+  }
+
+  function isLocalEcho(text){
+    const now = Date.now();
+    for(let i=0;i<localDanmu.length;i++){
+      if(localDanmu[i].text === text && now - localDanmu[i].t < 10000){
+        localDanmu.splice(i,1);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function loadDanmuHistory(){
+    pubsub.history({
+      channel: DANMU_CHANNEL,
+      limit: 30,
+      onSuccess: function(res){
+        const msgs = (res && res.content && res.content.messages) || [];
+        msgs.forEach(function(m){
+          addDanmu(m.content, m.content + "@" + m.time, false);
+        });
+        console.log("历史弹幕 " + msgs.length + " 条");
+      },
+      onFailed: function(err){ console.log("历史弹幕加载失败", err); }
+    });
+  }
+
+  goEasy.connect({
+    onSuccess: function(){
+      gReady = true;
+      console.log("GoEasy 已连接");
+      pubsub.subscribe({
+        channel: DANMU_CHANNEL,
+        onMessage: function(message){
+          const text = message.content;
+          if(isLocalEcho(text)) return;
+          addDanmu(text, text + "@" + message.time, true);
+        }
+      });
+      pubsub.subscribe({
+        channel: MSG_CHANNEL,
+        onMessage: function(message){
+          handleRemoteMsg(message);
+        }
+      });
+      loadDanmuHistory();
+      loadMsgHistory();
+    },
+    onFailed: function(err){ console.log("GoEasy 连接失败", err); }
+  });
+
+  // 定时从池子循环抛出弹幕
   function loopPool(){
-    if(danmuPool.length>0){
+    if(danmuPool.length > 0){
       const idx = Math.floor(Math.random()*danmuPool.length);
       spawnOneDanmu(danmuPool[idx]);
     }
   }
-  setInterval(loopPool,1200);
+  setInterval(loopPool, 1600);
 
   document.getElementById("sendDanmu").onclick = function(){
     const txt = document.getElementById("danmuInput").value.trim();
-    if(txt){
-      danmuPool.push(txt);
-      spawnOneDanmu(txt);
-      document.getElementById("danmuInput").value = "";
-    }
+    if(!txt) return;
+    document.getElementById("danmuInput").value = "";
+    addDanmu(txt, "local@" + Date.now(), true);
+    localDanmu.push({text: txt, t: Date.now()});
+    pubsub.publish({
+      channel: DANMU_CHANNEL,
+      message: txt,
+      onFailed: function(err){ console.log("弹幕发送失败", err); }
+    });
+  };
+  // ===== 全网互通留言簿（GoEasy 实时 + 历史） =====
+  const msgList = document.getElementById("msgList");
+  const msgSeen = {};
+  const localMsg = [];
+
+  function renderMsg(nick, bless, key, toTop){
+    if(!bless) return;
+    if(msgSeen[key]) return;
+    msgSeen[key] = 1;
+    const wrap = document.createElement("div");
+    wrap.className = "msg-item";
+    wrap.innerHTML = '<div class="msg-content">【' + nick + '】' + bless + '</div>';
+    if(toTop){ msgList.prepend(wrap); } else { msgList.appendChild(wrap); }
   }
 
-  //留言
+  function handleRemoteMsg(message){
+    let data;
+    try{ data = JSON.parse(message.content); }catch(e){ return; }
+    const raw = data.n + "|" + data.b;
+    const now = Date.now();
+    let self = false;
+    for(let i=0;i<localMsg.length;i++){
+      if(localMsg[i].raw === raw && now - localMsg[i].t < 15000){
+        localMsg.splice(i,1); self = true; break;
+      }
+    }
+    if(self) return;
+    renderMsg(data.n, data.b, raw + "@" + message.time, true);
+  }
+
+  function loadMsgHistory(){
+    pubsub.history({
+      channel: MSG_CHANNEL,
+      limit: 30,
+      onSuccess: function(res){
+        const msgs = (res && res.content && res.content.messages) || [];
+        msgs.forEach(function(m){
+          let data;
+          try{ data = JSON.parse(m.content); }catch(e){ return; }
+          renderMsg(data.n, data.b, data.n + "|" + data.b + "@" + m.time, false);
+        });
+      },
+      onFailed: function(err){ console.log("历史留言加载失败", err); }
+    });
+  }
+
   document.getElementById("submitMsg").onclick = function(){
     const nick = document.getElementById("nickInput").value.trim() || "匿名星光";
     const bless = document.getElementById("blessInput").value.trim();
-    if(bless){
-      const wrap = document.createElement("div");
-      wrap.className = "msg-item";
-      wrap.innerHTML = `<div class="msg-content">【${nick}】${bless}</div>`;
-      document.getElementById("msgList").prepend(wrap);
-      document.getElementById("nickInput").value = "";
-      document.getElementById("blessInput").value = "";
-    }
-  }
-
+    if(!bless) return;
+    document.getElementById("nickInput").value = "";
+    document.getElementById("blessInput").value = "";
+    renderMsg(nick, bless, "local@" + Date.now(), true);
+    const raw = nick + "|" + bless;
+    localMsg.push({raw: raw, t: Date.now()});
+    pubsub.publish({
+      channel: MSG_CHANNEL,
+      message: JSON.stringify({n: nick, b: bless}),
+      onFailed: function(err){ console.log("留言发送失败", err); }
+    });
+  };
   //取件码
   document.getElementById("pickBtn").onclick = function(){
     const inputVal = document.getElementById("pickInput").value.trim();
